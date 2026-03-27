@@ -1,0 +1,5 @@
+{
+  "name": "Mistake Journal",
+  "description": "A study tracker for high school students to log mistakes, explanations, and review notes.",
+  "requestFramePermissions": ["microphone"]
+}
