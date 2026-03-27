@@ -4,8 +4,62 @@
  */
 
 import React, { useState, useRef, useEffect } from 'react';
-import { BookOpen, CheckCircle2, XCircle, AlertCircle, Tag, Clock, Microscope, Atom, Beaker, BookA, Languages, Globe, ChevronRight, Layers, Camera, Loader2, Mic, Square, Trash2, Plus, Pencil, Check, X, Image as ImageIcon, MoreVertical, Video, Heart, ChevronDown, Star } from 'lucide-react';
+import { BookOpen, CheckCircle2, XCircle, AlertCircle, Tag, Clock, Microscope, Atom, Beaker, BookA, Languages, Globe, ChevronRight, Layers, Camera, Loader2, Mic, Square, Trash2, Plus, Pencil, Check, X, Image as ImageIcon, MoreVertical, Video, Heart, ChevronDown, Star, LogOut, LogIn } from 'lucide-react';
 import { GoogleGenAI, Type } from '@google/genai';
+import { auth, db, signInWithGoogle, logout } from './firebase';
+import { onAuthStateChanged, User, createUserWithEmailAndPassword, signInWithEmailAndPassword } from 'firebase/auth';
+import { collection, doc, setDoc, getDoc, getDocs, updateDoc, deleteDoc, onSnapshot, query, where, serverTimestamp } from 'firebase/firestore';
+
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string;
+    email?: string | null;
+    emailVerified?: boolean;
+    isAnonymous?: boolean;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId: string;
+      displayName: string | null;
+      email: string | null;
+      photoUrl: string | null;
+    }[];
+  }
+}
+
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo: auth.currentUser?.providerData.map(provider => ({
+        providerId: provider.providerId,
+        displayName: provider.displayName,
+        email: provider.email,
+        photoUrl: provider.photoURL
+      })) || []
+    },
+    operationType,
+    path
+  }
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
 
 const getSubjectIcon = (subject: string, size: number = 18) => {
   switch (subject) {
@@ -131,8 +185,12 @@ const VoiceRecorder = ({ onSave }: { onSave: (audioUrl: string) => void }) => {
 
       mediaRecorder.onstop = () => {
         const blob = new Blob(chunksRef.current, { type: 'audio/webm' });
-        const url = URL.createObjectURL(blob);
-        onSave(url);
+        const reader = new FileReader();
+        reader.readAsDataURL(blob);
+        reader.onloadend = () => {
+          const base64data = reader.result as string;
+          onSave(base64data);
+        };
         stream.getTracks().forEach(track => track.stop());
       };
 
@@ -167,8 +225,17 @@ const VoiceRecorder = ({ onSave }: { onSave: (audioUrl: string) => void }) => {
 };
 
 export default function App() {
+  const [user, setUser] = useState<User | null>(null);
+  const [userProfile, setUserProfile] = useState<any>(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [username, setUsername] = useState('');
+  const [userNumber, setUserNumber] = useState('');
+  const [authError, setAuthError] = useState('');
   const [navigation, setNavigation] = useState(INITIAL_NAVIGATION);
-  const [mistakes, setMistakes] = useState<any[]>(MOCK_MISTAKES);
+  const [mistakes, setMistakes] = useState<any[]>([]);
   const [selectedSubject, setSelectedSubject] = useState<string>('All');
   const [selectedLecture, setSelectedLecture] = useState<string>('All');
   const [zoomLevel, setZoomLevel] = useState(100);
@@ -178,6 +245,48 @@ export default function App() {
     // Reset root font size in case it was previously changed by the old zoom method
     document.documentElement.style.fontSize = '';
   }, []);
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setIsAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!isAuthReady) return;
+    
+    if (user) {
+      // Fetch user profile
+      const userDocRef = doc(db, 'users', user.uid);
+      const unsubscribeUser = onSnapshot(userDocRef, (docSnap) => {
+        if (docSnap.exists()) {
+          setUserProfile(docSnap.data());
+        }
+      });
+
+      const q = query(collection(db, `users/${user.uid}/mistakes`));
+      const unsubscribeMistakes = onSnapshot(q, (snapshot) => {
+        const mistakesData = snapshot.docs.map(doc => ({
+          id: doc.id,
+          ...doc.data()
+        }));
+        // Sort by date descending (newest first)
+        mistakesData.sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        setMistakes(mistakesData);
+      }, (error) => {
+        handleFirestoreError(error, OperationType.LIST, `users/${user.uid}/mistakes`);
+      });
+      return () => {
+        unsubscribeUser();
+        unsubscribeMistakes();
+      };
+    } else {
+      setMistakes([]);
+      setUserProfile(null);
+    }
+  }, [user, isAuthReady]);
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [uploadContext, setUploadContext] = useState<{subject: string, lecture: string} | null>(null);
@@ -193,12 +302,15 @@ export default function App() {
   const [editingLecture, setEditingLecture] = useState<{subject: string, oldName: string} | null>(null);
   const [editingLectureInput, setEditingLectureInput] = useState('');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [editingNoteId, setEditingNoteId] = useState<number | null>(null);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [noteInput, setNoteInput] = useState('');
-  const [editingSourceId, setEditingSourceId] = useState<number | null>(null);
+  const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [customSourceInput, setCustomSourceInput] = useState('');
-  const [openSourceDropdown, setOpenSourceDropdown] = useState<number | null>(null);
+  const [openSourceDropdown, setOpenSourceDropdown] = useState<string | null>(null);
   const [customSources, setCustomSources] = useState<string[]>([]);
+  
+  const [editingMistakeId, setEditingMistakeId] = useState<string | null>(null);
+  const [editForm, setEditForm] = useState<any>({});
 
   const handleBgFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -251,12 +363,14 @@ export default function App() {
       return nav;
     }));
 
-    setMistakes(prev => prev.map(m => {
-      if (m.subject === subject && m.lecture === oldName) {
-        return { ...m, lecture: newName };
+    const mistakesToUpdate = mistakes.filter(m => m.subject === subject && m.lecture === oldName);
+    mistakesToUpdate.forEach(async (m) => {
+      try {
+        await updateDoc(doc(db, `users/${user!.uid}/mistakes/${m.id}`), { lecture: newName });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `users/${user!.uid}/mistakes/${m.id}`);
       }
-      return m;
-    }));
+    });
 
     if (selectedSubject === subject && selectedLecture === oldName) {
       setSelectedLecture(newName);
@@ -299,6 +413,7 @@ export default function App() {
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!user) return;
     const file = e.target.files?.[0];
     if (!file || !uploadContext) return;
 
@@ -336,9 +451,10 @@ export default function App() {
                   question: { type: Type.STRING, description: "The question text" },
                   myAnswer: { type: Type.STRING, description: "The student's incorrect answer" },
                   correctAnswer: { type: Type.STRING, description: "The correct answer" },
-                  explanation: { type: Type.STRING, description: "Explanation of why the student was wrong and how to get the right answer" }
+                  explanation: { type: Type.STRING, description: "Explanation of why the student was wrong and how to get the right answer" },
+                  difficulty: { type: Type.NUMBER, description: "Estimated difficulty percentage of the question (0-100)" }
                 },
-                required: ["topic", "question", "myAnswer", "correctAnswer", "explanation"]
+                required: ["topic", "question", "myAnswer", "correctAnswer", "explanation", "difficulty"]
               }
             }
           });
@@ -346,7 +462,7 @@ export default function App() {
           if (response.text) {
             const aiData = JSON.parse(response.text);
             const newMistake = {
-              id: Date.now(),
+              uid: user.uid,
               subject: uploadContext.subject,
               lecture: uploadContext.lecture,
               topic: aiData.topic || 'General',
@@ -355,13 +471,19 @@ export default function App() {
               myAnswer: aiData.myAnswer || 'Unknown',
               correctAnswer: aiData.correctAnswer || 'Unknown',
               explanation: aiData.explanation || 'No explanation provided.',
+              difficulty: Number(aiData.difficulty) || 50,
               status: 'Needs Review',
               date: new Date().toISOString().split('T')[0],
+              createdAt: serverTimestamp(),
             };
             
-            setMistakes(prev => [newMistake, ...prev]);
-            setSelectedSubject(uploadContext.subject);
-            setSelectedLecture(uploadContext.lecture);
+            try {
+              await setDoc(doc(collection(db, `users/${user.uid}/mistakes`)), newMistake);
+              setSelectedSubject(uploadContext.subject);
+              setSelectedLecture(uploadContext.lecture);
+            } catch (error) {
+              handleFirestoreError(error, OperationType.CREATE, `users/${user.uid}/mistakes`);
+            }
           }
         } catch (err) {
           console.error("AI Error:", err);
@@ -386,54 +508,290 @@ export default function App() {
     return matchSubject && matchLecture;
   });
 
-  const updateMistakeStatus = (id: number, newStatus: string) => {
-    setMistakes(prev => prev.map(m => m.id === id ? { ...m, status: newStatus } : m));
+  const updateMistakeStatus = async (id: string, newStatus: string) => {
+    if (!user) return;
+    try {
+      await updateDoc(doc(db, `users/${user.uid}/mistakes/${id}`), { status: newStatus });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}/mistakes/${id}`);
+    }
   };
 
-  const updateMistakeSource = (id: number, newSource: string) => {
-    setMistakes(prev => prev.map(m => m.id === id ? { ...m, source: newSource } : m));
+  const updateMistakeSource = async (id: string, newSource: string) => {
+    if (!user) return;
+    try {
+      await updateDoc(doc(db, `users/${user.uid}/mistakes/${id}`), { source: newSource });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}/mistakes/${id}`);
+    }
   };
 
-  const updateMistakeDifficulty = (id: number, difficulty: number) => {
-    setMistakes(prev => prev.map(m => m.id === id ? { ...m, difficulty } : m));
+  const updateMistakeDifficulty = async (id: string, difficulty: number) => {
+    if (!user) return;
+    try {
+      await updateDoc(doc(db, `users/${user.uid}/mistakes/${id}`), { difficulty });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}/mistakes/${id}`);
+    }
   };
 
-  const handleSaveNote = (id: number) => {
-    setMistakes(prev => prev.map(m => m.id === id ? { ...m, note: noteInput } : m));
-    setEditingNoteId(null);
-    setNoteInput('');
+  const handleSaveNote = async (id: string) => {
+    if (!user) return;
+    try {
+      await updateDoc(doc(db, `users/${user.uid}/mistakes/${id}`), { note: noteInput });
+      setEditingNoteId(null);
+      setNoteInput('');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}/mistakes/${id}`);
+    }
   };
 
-  const handleSaveAudio = (id: number, audioUrl: string) => {
-    setMistakes(prev => prev.map(m => m.id === id ? { ...m, audioUrl } : m));
+  const handleSaveAudio = async (id: string, audioUrl: string) => {
+    if (!user) return;
+    try {
+      await updateDoc(doc(db, `users/${user.uid}/mistakes/${id}`), { audioUrl });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}/mistakes/${id}`);
+    }
   };
 
-  const handleDeleteAudio = (id: number) => {
-    setMistakes(prev => prev.map(m => {
-      if (m.id === id) {
-        const { audioUrl, ...rest } = m;
-        return rest;
-      }
-      return m;
-    }));
+  const handleDeleteAudio = async (id: string) => {
+    if (!user) return;
+    try {
+      await updateDoc(doc(db, `users/${user.uid}/mistakes/${id}`), { audioUrl: null });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}/mistakes/${id}`);
+    }
   };
 
-  const handleVideoUpload = (id: number, e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleVideoUpload = async (id: string, e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!user) return;
     const file = e.target.files?.[0];
     if (!file) return;
-    const videoUrl = URL.createObjectURL(file);
-    setMistakes(prev => prev.map(m => m.id === id ? { ...m, videoUrl } : m));
+    
+    if (file.size > 700 * 1024) {
+      alert("Video file is too large for database storage. Please select a file under 700KB.");
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.readAsDataURL(file);
+    reader.onloadend = async () => {
+      const videoUrl = reader.result as string;
+      try {
+        await updateDoc(doc(db, `users/${user.uid}/mistakes/${id}`), { videoUrl });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}/mistakes/${id}`);
+      }
+    };
   };
 
-  const handleDeleteVideo = (id: number) => {
-    setMistakes(prev => prev.map(m => {
-      if (m.id === id) {
-        const { videoUrl, ...rest } = m;
-        return rest;
-      }
-      return m;
-    }));
+  const handleDeleteVideo = async (id: string) => {
+    if (!user) return;
+    try {
+      await updateDoc(doc(db, `users/${user.uid}/mistakes/${id}`), { videoUrl: null });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}/mistakes/${id}`);
+    }
   };
+
+  const handleDeleteMistake = async (id: string) => {
+    if (!user) return;
+    try {
+      await deleteDoc(doc(db, `users/${user.uid}/mistakes/${id}`));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `users/${user.uid}/mistakes/${id}`);
+    }
+  };
+
+  const handleEditMistake = (mistake: any) => {
+    setEditingMistakeId(mistake.id);
+    setEditForm({
+      question: mistake.question || '',
+      myAnswer: mistake.myAnswer || '',
+      correctAnswer: mistake.correctAnswer || '',
+      explanation: mistake.explanation || '',
+      topic: mistake.topic || '',
+    });
+  };
+
+  const handleSaveEditMistake = async (id: string) => {
+    if (!user) return;
+    try {
+      await updateDoc(doc(db, `users/${user.uid}/mistakes/${id}`), {
+        question: editForm.question,
+        myAnswer: editForm.myAnswer,
+        correctAnswer: editForm.correctAnswer,
+        explanation: editForm.explanation,
+        topic: editForm.topic,
+      });
+      setEditingMistakeId(null);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}/mistakes/${id}`);
+    }
+  };
+
+  if (!isAuthReady) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-rose-50">
+        <Loader2 className="animate-spin text-rose-500" size={32} />
+      </div>
+    );
+  }
+
+  const handleEmailAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    
+    if (authMode === 'signup' && (!username || !userNumber)) {
+      setAuthError('Please fill in all fields');
+      return;
+    }
+
+    try {
+      if (authMode === 'signup') {
+        const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+        await setDoc(doc(db, 'users', userCredential.user.uid), {
+          uid: userCredential.user.uid,
+          email,
+          username,
+          userNumber,
+          createdAt: serverTimestamp()
+        });
+      } else {
+        await signInWithEmailAndPassword(auth, email, password);
+      }
+    } catch (error: any) {
+      setAuthError(error.message || 'Authentication failed');
+    }
+  };
+
+  if (!user) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-rose-50 font-sans">
+        <div className="bg-white p-8 rounded-2xl shadow-xl max-w-md w-full text-center border border-rose-100">
+          <div className="w-16 h-16 bg-rose-100 rounded-2xl flex items-center justify-center mx-auto mb-6 shadow-inner">
+            <BookOpen className="text-rose-500" size={32} />
+          </div>
+          <h1 className="text-3xl font-bold text-stone-800 mb-2">Mistake Journal</h1>
+          <p className="text-stone-500 mb-6 text-sm">Sign in to save your mistakes and track your progress securely.</p>
+          
+          <form onSubmit={handleEmailAuth} className="space-y-4 mb-6 text-left">
+            {authError && (
+              <div className="p-3 bg-red-50 text-red-600 text-sm rounded-lg border border-red-100">
+                {authError}
+              </div>
+            )}
+            
+            {authMode === 'signup' && (
+              <>
+                <div>
+                  <label className="block text-sm font-medium text-stone-700 mb-1">Username</label>
+                  <input
+                    type="text"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    className="w-full px-3 py-2 border border-stone-300 rounded-lg focus:ring-2 focus:ring-rose-500 focus:border-rose-500 outline-none"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-stone-700 mb-1">User Number</label>
+                  <input
+                    type="text"
+                    value={userNumber}
+                    onChange={(e) => setUserNumber(e.target.value)}
+                    className="w-full px-3 py-2 border border-stone-300 rounded-lg focus:ring-2 focus:ring-rose-500 focus:border-rose-500 outline-none"
+                    required
+                  />
+                </div>
+              </>
+            )}
+            
+            <div>
+              <label className="block text-sm font-medium text-stone-700 mb-1">Email</label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg focus:ring-2 focus:ring-rose-500 focus:border-rose-500 outline-none"
+                required
+              />
+            </div>
+            
+            <div>
+              <label className="block text-sm font-medium text-stone-700 mb-1">Password</label>
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full px-3 py-2 border border-stone-300 rounded-lg focus:ring-2 focus:ring-rose-500 focus:border-rose-500 outline-none"
+                required
+              />
+            </div>
+
+            <button
+              type="submit"
+              className="w-full bg-rose-600 text-white font-medium py-2.5 px-4 rounded-xl hover:bg-rose-700 transition-colors shadow-sm"
+            >
+              {authMode === 'login' ? 'Sign In' : 'Create Account'}
+            </button>
+          </form>
+
+          <div className="flex items-center gap-4 mb-6">
+            <div className="flex-1 h-px bg-stone-200"></div>
+            <span className="text-sm text-stone-400">or</span>
+            <div className="flex-1 h-px bg-stone-200"></div>
+          </div>
+
+          <button
+            onClick={async () => {
+              try {
+                const user = await signInWithGoogle();
+                if (user) {
+                  // Ensure user document exists for Google sign-ins too
+                  const userDocRef = doc(db, 'users', user.uid);
+                  const userDocSnap = await getDoc(userDocRef);
+                  if (!userDocSnap.exists()) {
+                    await setDoc(userDocRef, {
+                      uid: user.uid,
+                      email: user.email,
+                      username: user.displayName || 'Google User',
+                      userNumber: 'N/A',
+                      createdAt: serverTimestamp()
+                    });
+                  }
+                }
+              } catch (error: any) {
+                setAuthError(error.message || 'Google sign in failed');
+              }
+            }}
+            className="w-full flex items-center justify-center gap-3 bg-white border border-stone-200 text-stone-700 font-medium py-2.5 px-4 rounded-xl hover:bg-stone-50 transition-colors shadow-sm mb-4"
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" xmlns="http://www.w3.org/2000/svg">
+              <g transform="matrix(1, 0, 0, 1, 27.009001, -39.238998)">
+                <path fill="#4285F4" d="M -3.264 51.509 C -3.264 50.719 -3.334 49.969 -3.454 49.239 L -14.754 49.239 L -14.754 53.749 L -8.284 53.749 C -8.574 55.229 -9.424 56.479 -10.684 57.329 L -10.684 60.329 L -6.824 60.329 C -4.564 58.239 -3.264 55.159 -3.264 51.509 Z"/>
+                <path fill="#34A853" d="M -14.754 63.239 C -11.514 63.239 -8.804 62.159 -6.824 60.329 L -10.684 57.329 C -11.764 58.049 -13.134 58.489 -14.754 58.489 C -17.884 58.489 -20.534 56.379 -21.484 53.529 L -25.464 53.529 L -25.464 56.619 C -23.494 60.539 -19.444 63.239 -14.754 63.239 Z"/>
+                <path fill="#FBBC05" d="M -21.484 53.529 C -21.734 52.809 -21.864 52.039 -21.864 51.239 C -21.864 50.439 -21.724 49.669 -21.484 48.949 L -21.484 45.859 L -25.464 45.859 C -26.284 47.479 -26.754 49.299 -26.754 51.239 C -26.754 53.179 -26.284 54.999 -25.464 56.619 L -21.484 53.529 Z"/>
+                <path fill="#EA4335" d="M -14.754 43.989 C -12.984 43.989 -11.404 44.599 -10.154 45.789 L -6.734 42.369 C -8.804 40.429 -11.514 39.239 -14.754 39.239 C -19.444 39.239 -23.494 41.939 -25.464 45.859 L -21.484 48.949 C -20.534 46.099 -17.884 43.989 -14.754 43.989 Z"/>
+              </g>
+            </svg>
+            Continue with Google
+          </button>
+
+          <button
+            onClick={() => {
+              setAuthMode(authMode === 'login' ? 'signup' : 'login');
+              setAuthError('');
+            }}
+            className="text-sm text-rose-600 hover:text-rose-700 font-medium"
+          >
+            {authMode === 'login' ? "Don't have an account? Sign up" : 'Already have an account? Sign in'}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-screen bg-rose-50 text-stone-900 font-sans overflow-hidden">
@@ -643,6 +1001,32 @@ export default function App() {
             <span className="font-medium">Add Subject</span>
           </button>
         </div>
+
+        {/* User Profile & Logout */}
+        <div className="p-4 border-t border-rose-900 bg-rose-950/50">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-3 overflow-hidden">
+              {user?.photoURL ? (
+                <img src={user.photoURL} alt="Profile" className="w-8 h-8 rounded-full border border-rose-800" referrerPolicy="no-referrer" />
+              ) : (
+                <div className="w-8 h-8 rounded-full bg-rose-800 flex items-center justify-center text-rose-200 font-bold">
+                  {user?.email?.[0].toUpperCase() || 'U'}
+                </div>
+              )}
+              <div className="flex flex-col overflow-hidden">
+                <span className="text-sm font-medium text-white truncate">{userProfile?.username || user?.displayName || 'User'}</span>
+                <span className="text-xs text-rose-400 truncate">{user?.email}</span>
+              </div>
+            </div>
+            <button 
+              onClick={logout}
+              className="p-2 text-rose-400 hover:text-white hover:bg-rose-800 rounded-lg transition-colors"
+              title="Sign Out"
+            >
+              <LogOut size={16} />
+            </button>
+          </div>
+        </div>
       </aside>
 
       {/* Main Content Area */}
@@ -845,10 +1229,14 @@ export default function App() {
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         setCustomSources(prev => prev.filter(s => s !== src));
-                                        if (mistake.source === src) {
-                                          updateMistakeSource(mistake.id, 'General Questions');
-                                        }
-                                        setMistakes(prev => prev.map(m => m.source === src ? { ...m, source: 'General Questions' } : m));
+                                        const mistakesToUpdate = mistakes.filter(m => m.source === src);
+                                        mistakesToUpdate.forEach(async (m) => {
+                                          try {
+                                            await updateDoc(doc(db, `users/${user!.uid}/mistakes/${m.id}`), { source: 'General Questions' });
+                                          } catch (error) {
+                                            handleFirestoreError(error, OperationType.UPDATE, `users/${user!.uid}/mistakes/${m.id}`);
+                                          }
+                                        });
                                       }}
                                       className="text-stone-400 hover:text-red-500 p-1 rounded hover:bg-red-50"
                                       title="Delete custom source"
@@ -926,24 +1314,24 @@ export default function App() {
                         </span>
                       </div>
                       <div className="flex items-center gap-4">
-                        <div className="flex items-center gap-1 bg-white px-2.5 py-1 rounded-full border border-rose-100 shadow-sm">
-                          <span className="text-[10px] font-bold text-rose-400 uppercase tracking-wider mr-1">Difficulty</span>
-                          <div className="flex items-center gap-0.5">
-                            {[1, 2, 3, 4, 5].map((level) => (
-                              <button
-                                key={level}
-                                onClick={() => updateMistakeDifficulty(mistake.id, level)}
-                                className={`transition-transform hover:scale-125 ${
-                                  (mistake.difficulty || 0) >= level 
-                                    ? 'text-amber-400 drop-shadow-sm' 
-                                    : 'text-stone-200 hover:text-amber-200'
-                                }`}
-                                title={`Difficulty: ${level}/5`}
-                              >
-                                <Star size={14} fill={(mistake.difficulty || 0) >= level ? 'currentColor' : 'none'} />
-                              </button>
-                            ))}
+                        <div className="flex items-center gap-2 bg-white px-2.5 py-1 rounded-full border border-rose-100 shadow-sm group">
+                          <span className="text-[10px] font-bold text-rose-400 uppercase tracking-wider">Difficulty</span>
+                          <div 
+                            className="relative w-24 h-3 bg-stone-100 rounded-full overflow-hidden cursor-pointer shadow-inner"
+                            onClick={(e) => {
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const x = Math.max(0, Math.min(e.clientX - rect.left, rect.width));
+                              const percentage = Math.round((x / rect.width) * 100);
+                              updateMistakeDifficulty(mistake.id, percentage);
+                            }}
+                            title="Click to set difficulty percentage"
+                          >
+                            <div 
+                              className="absolute top-0 left-0 h-full bg-gradient-to-r from-amber-300 to-rose-400 transition-all duration-300 ease-out"
+                              style={{ width: `${mistake.difficulty || 0}%` }} 
+                            />
                           </div>
+                          <span className="text-xs font-bold text-stone-600 w-8 text-right">{mistake.difficulty || 0}%</span>
                         </div>
                         <div className="flex items-center gap-2">
                           <span className="inline-flex items-center gap-1 text-xs text-stone-400">
@@ -975,13 +1363,91 @@ export default function App() {
                             <option value="Completed">Completed</option>
                             <option value="Mastered">Mastered</option>
                           </select>
+                          <div className="flex items-center gap-1 ml-2 border-l border-rose-200 pl-3">
+                            <button
+                              onClick={() => handleEditMistake(mistake)}
+                              className="p-1.5 text-stone-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
+                              title="Edit Mistake"
+                            >
+                              <Pencil size={14} />
+                            </button>
+                            <button
+                              onClick={() => handleDeleteMistake(mistake.id)}
+                              className="p-1.5 text-stone-400 hover:text-red-600 hover:bg-red-50 rounded-md transition-colors"
+                              title="Delete Mistake"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
                         </div>
                       </div>
                     </div>
 
                     {/* Card Body */}
-                    <div className="p-6 space-y-6 rounded-b-xl">
-                      {/* Question */}
+                    {editingMistakeId === mistake.id ? (
+                      <div className="p-6 space-y-4 rounded-b-xl bg-rose-50/30">
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-500 uppercase tracking-wider mb-1">Topic</label>
+                          <input
+                            type="text"
+                            value={editForm.topic}
+                            onChange={(e) => setEditForm({...editForm, topic: e.target.value})}
+                            className="w-full px-3 py-2 border border-stone-200 rounded-lg focus:ring-2 focus:ring-rose-500 outline-none text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-500 uppercase tracking-wider mb-1">Question</label>
+                          <textarea
+                            value={editForm.question}
+                            onChange={(e) => setEditForm({...editForm, question: e.target.value})}
+                            className="w-full px-3 py-2 border border-stone-200 rounded-lg focus:ring-2 focus:ring-rose-500 outline-none text-sm min-h-[80px]"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <div>
+                            <label className="block text-xs font-semibold text-stone-500 uppercase tracking-wider mb-1">My Answer</label>
+                            <textarea
+                              value={editForm.myAnswer}
+                              onChange={(e) => setEditForm({...editForm, myAnswer: e.target.value})}
+                              className="w-full px-3 py-2 border border-stone-200 rounded-lg focus:ring-2 focus:ring-rose-500 outline-none text-sm font-mono min-h-[80px]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-stone-500 uppercase tracking-wider mb-1">Correct Answer</label>
+                            <textarea
+                              value={editForm.correctAnswer}
+                              onChange={(e) => setEditForm({...editForm, correctAnswer: e.target.value})}
+                              className="w-full px-3 py-2 border border-stone-200 rounded-lg focus:ring-2 focus:ring-rose-500 outline-none text-sm font-mono min-h-[80px]"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-stone-500 uppercase tracking-wider mb-1">Explanation</label>
+                          <textarea
+                            value={editForm.explanation}
+                            onChange={(e) => setEditForm({...editForm, explanation: e.target.value})}
+                            className="w-full px-3 py-2 border border-stone-200 rounded-lg focus:ring-2 focus:ring-rose-500 outline-none text-sm min-h-[80px]"
+                          />
+                        </div>
+                        <div className="flex justify-end gap-2 pt-2">
+                          <button
+                            onClick={() => setEditingMistakeId(null)}
+                            className="px-4 py-2 text-sm font-medium text-stone-600 hover:bg-stone-100 rounded-lg transition-colors"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            onClick={() => handleSaveEditMistake(mistake.id)}
+                            className="px-4 py-2 text-sm font-medium text-white bg-rose-600 hover:bg-rose-700 rounded-lg transition-colors flex items-center gap-2"
+                          >
+                            <Check size={16} />
+                            Save Changes
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="p-6 space-y-6 rounded-b-xl">
+                        {/* Question */}
                       <div>
                         <h3 className="text-sm font-semibold text-pink-400 uppercase tracking-wider mb-2">The Question</h3>
                         <p className="text-lg font-medium text-stone-800">{mistake.question}</p>
@@ -1137,8 +1603,9 @@ export default function App() {
                         </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  )}
+                </div>
+              ))}
               </div>
             )}
           </div>

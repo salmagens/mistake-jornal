@@ -1,0 +1,111 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User profile information.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "The user ID."
+        },
+        "email": {
+          "type": "string",
+          "description": "The user's email address."
+        },
+        "username": {
+          "type": "string",
+          "description": "The user's chosen username."
+        },
+        "userNumber": {
+          "type": "string",
+          "description": "The user's number."
+        },
+        "createdAt": {
+          "type": "timestamp",
+          "description": "When the user was created."
+        }
+      },
+      "required": ["uid", "email", "username", "userNumber", "createdAt"]
+    },
+    "Mistake": {
+      "title": "Mistake",
+      "description": "A recorded mistake for a student to review.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "The user ID of the owner."
+        },
+        "subject": {
+          "type": "string",
+          "description": "The subject of the mistake."
+        },
+        "lecture": {
+          "type": "string",
+          "description": "The lecture or chapter."
+        },
+        "topic": {
+          "type": "string",
+          "description": "The specific topic."
+        },
+        "question": {
+          "type": "string",
+          "description": "The question that was answered incorrectly."
+        },
+        "myAnswer": {
+          "type": "string",
+          "description": "The user's incorrect answer."
+        },
+        "correctAnswer": {
+          "type": "string",
+          "description": "The correct answer."
+        },
+        "explanation": {
+          "type": "string",
+          "description": "Explanation of why the user's answer was wrong."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Needs Review", "In Progress", "Needs More Info", "Completed", "Mastered"],
+          "description": "The review status."
+        },
+        "source": {
+          "type": "string",
+          "description": "Where the mistake occurred (e.g., Homework, Exam)."
+        },
+        "date": {
+          "type": "string",
+          "description": "The date the mistake was recorded."
+        },
+        "difficulty": {
+          "type": "number",
+          "description": "The difficulty percentage (0-100)."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional user notes."
+        },
+        "createdAt": {
+          "type": "timestamp",
+          "description": "When the record was created."
+        }
+      },
+      "required": ["uid", "subject", "lecture", "topic", "question", "myAnswer", "correctAnswer", "explanation", "status", "source", "date", "createdAt"]
+    }
+  },
+  "firestore": {
+    "users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/User"
+      },
+      "description": "User profiles."
+    },
+    "users/{userId}/mistakes/{mistakeId}": {
+      "schema": {
+        "$ref": "#/entities/Mistake"
+      },
+      "description": "Mistakes recorded by a specific user."
+    }
+  }
+}

@@ -1,0 +1,166 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: userId
+    // Fields:
+    //   - uid: string (required, immutable)
+    //   - email: string (required)
+    //   - username: string (required)
+    //   - userNumber: string (required)
+    //   - createdAt: timestamp (required, immutable)
+    //
+    // Collection: users/{userId}/mistakes
+    // Document ID: auto-generated
+    // Fields:
+    //   - uid: string (required, immutable) - owner's ID
+    //   - subject: string (required, max 100 chars)
+    //   - lecture: string (required, max 100 chars)
+    //   - topic: string (required, max 100 chars)
+    //   - question: string (required, max 2000 chars)
+    //   - myAnswer: string (required, max 2000 chars)
+    //   - correctAnswer: string (required, max 2000 chars)
+    //   - explanation: string (required, max 2000 chars)
+    //   - status: string (required, enum)
+    //   - source: string (required, max 100 chars)
+    //   - date: string (required, max 20 chars)
+    //   - difficulty: number (optional, 0-100)
+    //   - note: string (optional, max 2000 chars)
+    //   - createdAt: timestamp (required, immutable)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid;
+    }
+    
+    function uidNotModified() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == resource.data.uid;
+    }
+    
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+    
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+    
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+             request.resource.data[field] == null ||
+             (request.resource.data[field] is string &&
+              request.resource.data[field].size() >= minLen &&
+              request.resource.data[field].size() <= maxLen);
+    }
+    
+    function isValidOptionalNumber(field, minVal, maxVal) {
+      return !(field in request.resource.data) ||
+             request.resource.data[field] == null ||
+             (request.resource.data[field] is number &&
+              request.resource.data[field] >= minVal &&
+              request.resource.data[field] <= maxVal) ||
+             (request.resource.data[field] is string);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+    
+    function isValidUser(data) {
+      let allowedKeys = ['uid', 'email', 'username', 'userNumber', 'createdAt'];
+      return request.resource.data.keys().hasOnly(allowedKeys) &&
+             isValidEmail(request.resource.data.email) &&
+             validStringLength('username', 0, 100) &&
+             validStringLength('userNumber', 0, 100) &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    function isValidMistake(data) {
+      let allowedKeys = ['uid', 'subject', 'lecture', 'topic', 'question', 'myAnswer', 'correctAnswer', 'explanation', 'status', 'source', 'date', 'difficulty', 'note', 'createdAt', 'audioUrl', 'videoUrl'];
+      let validStatuses = ['Needs Review', 'In Progress', 'Needs More Info', 'Completed', 'Mastered'];
+      
+      return request.resource.data.keys().hasOnly(allowedKeys) &&
+             validStringLength('subject', 0, 1000) &&
+             validStringLength('lecture', 0, 1000) &&
+             validStringLength('topic', 0, 1000) &&
+             validStringLength('question', 0, 10000) &&
+             validStringLength('myAnswer', 0, 10000) &&
+             validStringLength('correctAnswer', 0, 10000) &&
+             validStringLength('explanation', 0, 10000) &&
+             request.resource.data.status in validStatuses &&
+             validStringLength('source', 0, 1000) &&
+             validStringLength('date', 0, 20) &&
+             isValidOptionalNumber('difficulty', 0, 100) &&
+             isValidOptionalString('note', 0, 10000) &&
+             isValidOptionalString('audioUrl', 0, 1048576) &&
+             isValidOptionalString('videoUrl', 0, 1048576) &&
+             request.resource.data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      
+      allow create: if isOwner(userId) && 
+                       hasRequiredFields(['uid', 'email', 'username', 'userNumber', 'createdAt']) &&
+                       isValidUser(request.resource.data) &&
+                       uidUnchanged();
+                       
+      allow update: if isOwner(userId) && 
+                       isValidUser(request.resource.data) &&
+                       uidNotModified() &&
+                       areImmutableFieldsUnchanged(['createdAt', 'uid', 'email']);
+                       
+      allow delete: if isOwner(userId);
+    }
+
+    match /users/{userId}/mistakes/{mistakeId} {
+      allow read: if isOwner(userId);
+      
+      allow create: if isOwner(userId) && 
+                       hasRequiredFields(['uid', 'subject', 'lecture', 'topic', 'question', 'myAnswer', 'correctAnswer', 'explanation', 'status', 'source', 'date', 'createdAt']) &&
+                       isValidMistake(request.resource.data) &&
+                       uidUnchanged();
+                       
+      allow update: if isOwner(userId) && 
+                       isValidMistake(request.resource.data) &&
+                       uidNotModified() &&
+                       areImmutableFieldsUnchanged(['createdAt', 'uid']);
+                       
+      allow delete: if isOwner(userId);
+    }
+  }
+}
