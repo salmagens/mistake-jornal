@@ -9,6 +9,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { auth, db, signInWithGoogle, logout } from './firebase';
 import { onAuthStateChanged, User, createUserWithEmailAndPassword, signInWithEmailAndPassword } from 'firebase/auth';
 import { collection, doc, setDoc, getDoc, getDocs, updateDoc, deleteDoc, onSnapshot, query, where, serverTimestamp } from 'firebase/firestore';
+import heic2any from 'heic2any';
 
 enum OperationType {
   CREATE = 'create',
@@ -414,88 +415,163 @@ export default function App() {
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!user) return;
-    const file = e.target.files?.[0];
-    if (!file || !uploadContext) return;
+    const originalFile = e.target.files?.[0];
+    if (!originalFile || !uploadContext) return;
 
     setIsAnalyzing(true);
+    
+    let file = originalFile;
+    if (file.type === 'image/heic' || file.name.toLowerCase().endsWith('.heic')) {
+      try {
+        const convertedBlob = await heic2any({ blob: file, toType: 'image/jpeg', quality: 0.8 });
+        const blobArray = Array.isArray(convertedBlob) ? convertedBlob : [convertedBlob];
+        file = new File(blobArray, file.name.replace(/\.heic$/i, '.jpg'), { type: 'image/jpeg' });
+      } catch (e) {
+        console.error("HEIC conversion error", e);
+        alert("Failed to convert HEIC image. Please try a different format.");
+        setIsAnalyzing(false);
+        setUploadContext(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        return;
+      }
+    }
+
     try {
       const reader = new FileReader();
       reader.onloadend = async () => {
-        const base64String = reader.result as string;
-        const mimeType = file.type;
-        
-        try {
-          const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY as string });
-          const response = await ai.models.generateContent({
-            model: 'gemini-3-flash-preview',
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    data: base64String.split(',')[1],
-                    mimeType: mimeType
-                  }
-                },
-                {
-                  text: `Analyze this image of a student's homework/test mistake for a ${uploadContext.subject} class. Extract the question, the student's incorrect answer, the correct answer, and provide a helpful explanation of the mistake and how to solve it correctly. Also identify the specific topic.`
-                }
-              ]
-            },
-            config: {
-              responseMimeType: "application/json",
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  topic: { type: Type.STRING, description: "The specific topic of the question" },
-                  source: { type: Type.STRING, description: "Whether this is from a 'Quiz', 'Homework', or 'General Questions'" },
-                  question: { type: Type.STRING, description: "The question text" },
-                  myAnswer: { type: Type.STRING, description: "The student's incorrect answer" },
-                  correctAnswer: { type: Type.STRING, description: "The correct answer" },
-                  explanation: { type: Type.STRING, description: "Explanation of why the student was wrong and how to get the right answer" },
-                  difficulty: { type: Type.NUMBER, description: "Estimated difficulty percentage of the question (0-100)" }
-                },
-                required: ["topic", "question", "myAnswer", "correctAnswer", "explanation", "difficulty"]
+        const img = new Image();
+        img.onload = async () => {
+          try {
+            const canvas = document.createElement('canvas');
+            const MAX_WIDTH = 1200;
+            const MAX_HEIGHT = 1200;
+            let width = img.width;
+            let height = img.height;
+
+            if (width > height) {
+              if (width > MAX_WIDTH) {
+                height *= MAX_WIDTH / width;
+                width = MAX_WIDTH;
+              }
+            } else {
+              if (height > MAX_HEIGHT) {
+                width *= MAX_HEIGHT / height;
+                height = MAX_HEIGHT;
               }
             }
-          });
 
-          if (response.text) {
-            const aiData = JSON.parse(response.text);
-            const newMistake = {
-              uid: user.uid,
-              subject: uploadContext.subject,
-              lecture: uploadContext.lecture,
-              topic: aiData.topic || 'General',
-              source: aiData.source || 'General Questions',
-              question: aiData.question || 'Unknown Question',
-              myAnswer: aiData.myAnswer || 'Unknown',
-              correctAnswer: aiData.correctAnswer || 'Unknown',
-              explanation: aiData.explanation || 'No explanation provided.',
-              difficulty: Number(aiData.difficulty) || 50,
-              status: 'Needs Review',
-              date: new Date().toISOString().split('T')[0],
-              createdAt: serverTimestamp(),
-            };
-            
-            try {
-              await setDoc(doc(collection(db, `users/${user.uid}/mistakes`)), newMistake);
-              setSelectedSubject(uploadContext.subject);
-              setSelectedLecture(uploadContext.lecture);
-            } catch (error) {
-              handleFirestoreError(error, OperationType.CREATE, `users/${user.uid}/mistakes`);
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(img, 0, 0, width, height);
             }
+            
+            const compressedBase64 = canvas.toDataURL('image/jpeg', 0.8);
+            const base64Data = compressedBase64.split(',')[1];
+            const mimeType = 'image/jpeg';
+            
+            let aiData;
+            try {
+              const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY as string });
+              const response = await ai.models.generateContent({
+                model: 'gemini-3-flash-preview',
+                contents: {
+                  parts: [
+                    {
+                      inlineData: {
+                        data: base64Data,
+                        mimeType: mimeType
+                      }
+                    },
+                    {
+                      text: `Analyze this image of a student's homework/test mistake for a ${uploadContext.subject} class. Extract the question, the student's incorrect answer, the correct answer, and provide a helpful explanation of the mistake and how to solve it correctly. Also identify the specific topic.`
+                    }
+                  ]
+                },
+                config: {
+                  responseMimeType: "application/json",
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      topic: { type: Type.STRING, description: "The specific topic of the question" },
+                      source: { type: Type.STRING, description: "Whether this is from a 'Quiz', 'Homework', or 'General Questions'" },
+                      question: { type: Type.STRING, description: "The question text" },
+                      myAnswer: { type: Type.STRING, description: "The student's incorrect answer" },
+                      correctAnswer: { type: Type.STRING, description: "The correct answer" },
+                      explanation: { type: Type.STRING, description: "Explanation of why the student was wrong and how to get the right answer" },
+                      difficulty: { type: Type.NUMBER, description: "Estimated difficulty percentage of the question (0-100)" }
+                    },
+                    required: ["topic", "question", "myAnswer", "correctAnswer", "explanation", "difficulty"]
+                  }
+                }
+              });
+
+              if (response.text) {
+                let jsonStr = response.text.trim();
+                if (jsonStr.startsWith('```json')) {
+                  jsonStr = jsonStr.replace(/^```json\n/, '').replace(/\n```$/, '');
+                } else if (jsonStr.startsWith('```')) {
+                  jsonStr = jsonStr.replace(/^```\n/, '').replace(/\n```$/, '');
+                }
+                aiData = JSON.parse(jsonStr);
+              }
+            } catch (aiErr: any) {
+              console.error("AI Generation Error:", aiErr);
+              alert(`AI Error: ${aiErr.message || 'Failed to analyze image'}`);
+              setIsAnalyzing(false);
+              setUploadContext(null);
+              if (fileInputRef.current) fileInputRef.current.value = '';
+              return;
+            }
+
+            if (aiData) {
+              const newMistake = {
+                uid: user.uid,
+                subject: String(uploadContext.subject),
+                lecture: String(uploadContext.lecture),
+                topic: String(aiData.topic || 'General'),
+                source: String(aiData.source || 'General Questions'),
+                question: String(aiData.question || 'Unknown Question'),
+                myAnswer: String(aiData.myAnswer || 'Unknown'),
+                correctAnswer: String(aiData.correctAnswer || 'Unknown'),
+                explanation: String(aiData.explanation || 'No explanation provided.'),
+                difficulty: typeof aiData.difficulty === 'number' ? aiData.difficulty : (Number(aiData.difficulty) || 50),
+                status: 'Needs Review',
+                date: new Date().toISOString().split('T')[0],
+                createdAt: serverTimestamp(),
+              };
+              
+              try {
+                await setDoc(doc(collection(db, `users/${user.uid}/mistakes`)), newMistake);
+                setSelectedSubject(uploadContext.subject);
+                setSelectedLecture(uploadContext.lecture);
+              } catch (fsError: any) {
+                console.error("Firestore Error:", fsError);
+                alert(`Database Error: ${fsError.message || 'Failed to save mistake'}`);
+              }
+            }
+          } catch (err: any) {
+            console.error("Processing Error:", err);
+            alert(`Processing Error: ${err.message || 'Failed to process image'}`);
+          } finally {
+            setIsAnalyzing(false);
+            setUploadContext(null);
+            if (fileInputRef.current) fileInputRef.current.value = '';
           }
-        } catch (err) {
-          console.error("AI Error:", err);
-          alert("Failed to analyze the image. Please try again.");
-        } finally {
+        };
+        img.onerror = () => {
+          alert("Failed to load the image. Please try a different photo.");
           setIsAnalyzing(false);
           setUploadContext(null);
           if (fileInputRef.current) fileInputRef.current.value = '';
-        }
+        };
+        img.src = reader.result as string;
       };
       reader.readAsDataURL(file);
-    } catch (err) {
+    } catch (err: any) {
+      console.error("File Read Error:", err);
+      alert(`File Error: ${err.message || 'Failed to read file'}`);
       setIsAnalyzing(false);
       setUploadContext(null);
     }
